@@ -5,9 +5,9 @@ import { Effect } from "effect"
 import { Environment } from "../environment/index.js"
 import { FileSystem } from "../filesystem.js"
 
-/** Refuses a search where none can run yet: it needs a ripgrep binary the environment's spawner can start. */
-export const available = (environment: Environment.Interface) =>
-  environment.rg
+/** Refuses a search where none can run yet: standalone grep/glob require ripgrep and do not format paired-machine paths. */
+export const available = (environment: Environment.Interface, machine?: string) =>
+  environment.rg && machine === undefined
     ? Effect.void
     : Effect.fail(new ToolFailure({ message: `Search is not available on ${environment.id} yet.` }))
 
