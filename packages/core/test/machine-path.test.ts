@@ -1381,24 +1381,3 @@ on.effect("locks a machine file apart from a local file with the same path, and 
     }).pipe(Effect.provide(graph(tools)))
   }),
 )
-
-on.effect("refuses search on a machine instead of searching this server's disk", () =>
-  withTempDir((tmp) => {
-    const tools = fixture(tmp.path)
-    return Effect.gen(function* () {
-      const machines = yield* Machines.Service
-      const { id } = yield* connected(machines, "gpu")
-      const machine = yield* machines.get(id)
-      yield* machine.files.mkdir("/work")
-      const registry = yield* Tool.Service
-      for (const [name, input] of [
-        ["grep", { pattern: "alpha", path: "gpu:/work" }],
-        ["glob", { pattern: "*", path: "gpu:/work" }],
-      ] as const) {
-        const result = yield* executeTool(registry, call(name, input))
-        expect(result.status).toBe("error")
-        expect(result.error?.message).toBe("Search is not available on gpu yet.")
-      }
-    }).pipe(Effect.provide(graph(tools)))
-  }),
-)

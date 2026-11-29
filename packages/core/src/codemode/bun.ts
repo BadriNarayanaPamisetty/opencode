@@ -8,6 +8,7 @@ import { constants } from "os"
 import path from "path"
 import { fileURLToPath } from "url"
 import { Environment } from "../environment/index.js"
+import { EnvironmentPath } from "../environment/path.js"
 import { FileAccess } from "../file-access.js"
 import { FileMutation } from "../file-mutation.js"
 import { FileWrite } from "../file-write.js"
@@ -369,8 +370,13 @@ const scan = (pattern: string, input?: string | ScanOptions) => {
         (entry) => options?.onlyFiles === false || entry.type === "file",
       )
       if (options?.absolute !== true) return entries.map((entry) => entry.path)
-      const root = (yield* host.access.resolve({ path: cwd })).absolute
-      return entries.map((entry) => path.resolve(root, entry.path))
+      // An absolute result must be addressable again: a file on another machine carries its name, as a tool path does.
+      const root = yield* host.access.resolve({ path: cwd, kind: "directory" })
+      const rules = root.environment.path
+      return entries.map((entry) => {
+        const absolute = rules.resolve(root.absolute, entry.path)
+        return root.machine === undefined ? absolute : formatMachinePath(root.machine, rules, absolute)
+      })
     }),
   )
 }
@@ -378,14 +384,25 @@ const scan = (pattern: string, input?: string | ScanOptions) => {
 // The entries under `cwd` that a pattern matches, each by its path as the pattern names it, without a leading `./`.
 const glob = (host: Host, given: string, cwd: string, dot: boolean) =>
   Effect.gen(function* () {
-    const pattern = given.replace(/^(\.\/)+/, "")
+    // The rules of the machine `cwd` names, so a Windows drive and backslash separators are read there, not here.
+    const directory = yield* host.access.resolve({ path: cwd, kind: "directory" })
+    const rules = directory.environment.path
+    const pattern = (rules.sep === "\\" ? given.replaceAll("\\", "/") : given).replace(/^(\.\/)+/, "")
     const segments = pattern.split("/")
     const wild = segments.findIndex((segment) => /[*?[\]{}()!+@]/.test(segment))
     // The fixed part of the pattern is where listing starts. An absolute pattern keeps its root and gives absolute
     // paths. Bun scans are filesystem reads, independent of the glob tool's permission. Ask read permission for
     // the listing root, and external-directory approval where it lists outside the project.
-    const fixed = (wild < 0 ? segments : segments.slice(0, wild)).join("/") || (path.isAbsolute(pattern) ? "/" : ".")
-    const base = path.isAbsolute(pattern) ? fixed : path.join(cwd, fixed)
+    const absolute = rules.isAbsolute(pattern)
+    const fixed =
+      (wild < 0 ? segments : segments.slice(0, wild)).join("/") || (absolute ? rules.parse(pattern).root : ".")
+    // When `cwd` explicitly names a machine (e.g. `win:\\server\share\repo`), join against its resolved absolute path
+    // so UNC roots stay whole and absolute patterns stay on that machine. Otherwise keep the relative form so permission
+    // resources stay relative to the session's current directory.
+    const explicit = directory.machine !== undefined && EnvironmentPath.parse(cwd) !== undefined
+    const listing = absolute ? fixed : rules.join(explicit ? directory.absolute : cwd, fixed)
+    const native = rules.sep === "\\" ? rules.normalize(listing) : listing
+    const base = explicit ? formatMachinePath(directory.machine!, rules, native) : native
     const target = yield* host.access.resolve({ path: base, kind: "directory" })
     yield* host.access.authorizeExternal([target], host.context)
     yield* host.permission.assert({
@@ -400,7 +417,9 @@ const glob = (host: Host, given: string, cwd: string, dot: boolean) =>
       const type = yield* typeOf(target.environment.files, root)
       return type === undefined ? [] : [{ path: pattern, type }]
     }
-    const entries = yield* walk(target.environment.files, root, {
+    // One file call per directory rather than a flat `rg --files`: a scan stays exact that way, since ripgrep would
+    // apply ignore files, report symlinks as files and list none of the directories `onlyFiles: false` asks for.
+    const entries = yield* walk(target.environment.files, rules, root, {
       // Deep enough for every segment after the fixed part; `**` can match any depth.
       depth: pattern.includes("**") ? Infinity : segments.length - wild,
       // Without `dot`, only a segment that names a leading dot itself matches inside a hidden directory.
@@ -415,35 +434,51 @@ const glob = (host: Host, given: string, cwd: string, dot: boolean) =>
     const matches = Glob.matcher(pattern, { dot })
     return entries
       .map((entry) => ({
-        path: path.isAbsolute(pattern) ? path.join(base, entry.path) : path.join(path.relative(cwd, base), entry.path),
+        // Paths relative to `cwd`, or absolute for an absolute pattern, by the rules of the machine they are on.
+        path: absolute
+          ? rules.join(target.absolute, entry.path)
+          : rules.join(rules.relative(directory.absolute, target.absolute), entry.path),
         type: entry.type,
       }))
-      .filter((entry) => matches(entry.path))
+      .filter((entry) => matches(rules.sep === "\\" ? entry.path.replaceAll("\\", "/") : entry.path))
   })
 
 type Entry = { readonly path: string; readonly type: Environment.FileType }
 
 // Lists `depth` levels below `directory`: 1 is its own entries, Infinity everything. It goes into a directory whose
-// name starts with a dot only when `hidden` is set.
+// name starts with a dot only when `hidden` is set. It walks with the machine's rules, and names each entry with
+// forward slashes so a pattern written that way matches wherever the files are.
 const walk = (
   files: Environment.Files,
+  rules: path.PlatformPath,
   directory: string,
   options: { readonly depth: number; readonly hidden: boolean },
   prefix = "",
 ): Effect.Effect<Array<Entry>, Environment.NotFound | Environment.WrongKind | Environment.Failed> =>
-  files.list(path.join(directory, prefix)).pipe(
+  files.list(rules.join(directory, prefix)).pipe(
     Effect.flatMap((entries) =>
       Effect.forEach(entries, (entry) => {
-        const item = { path: path.join(prefix, entry.name), type: entry.type }
+        const item = { path: prefix === "" ? entry.name : `${prefix}/${entry.name}`, type: entry.type }
         if (options.depth <= 1 || entry.type !== "directory" || (!options.hidden && entry.name.startsWith(".")))
           return Effect.succeed([item])
-        return walk(files, directory, { ...options, depth: options.depth - 1 }, item.path).pipe(
+        return walk(files, rules, directory, { ...options, depth: options.depth - 1 }, item.path).pipe(
           Effect.map((inside) => [item, ...inside]),
         )
       }),
     ),
     Effect.map((items) => items.flat()),
   )
+
+/**
+ * A path on a machine as a tool path writes it: its absolute path there, with the machine in front. A drive path uses
+ * forward slashes, as resources do; a UNC share keeps its backslashes, which is the only form `EnvironmentPath.parse`
+ * reads back.
+ */
+const formatMachinePath = (machine: Environment.ID, rules: path.PlatformPath, absolute: string) => {
+  if (rules.sep !== "\\") return EnvironmentPath.format(machine, absolute)
+  const native = rules.normalize(absolute)
+  return EnvironmentPath.format(machine, /^[A-Za-z]:[\\/]/.test(native) ? native.replaceAll("\\", "/") : native)
+}
 
 // Only part of Bun's options are implemented. Naming another fails, since ignoring it would give a wrong result.
 const supports = (api: string, options: object | undefined, supported: ReadonlyArray<string>) => {
